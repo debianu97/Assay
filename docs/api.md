@@ -454,6 +454,22 @@ Response:
   trustline check, and `reason` when that asset's scan failed outright (the
   `finding` is then absent rather than rendered as a clear answer).
 
+Scanning and the page deadline:
+
+- A page's assets are scanned concurrently, at most `ExposureConcurrency`
+  at a time (default 4, set on `api.Server`; 1 scans sequentially). The bound
+  is per request, and the per-client rate limit below still applies. The
+  `assets[]` order is always the trustline order, whatever order the scans
+  finish in.
+- A page has a 90 s deadline. When it passes, the page returns the longest
+  run of assets, from the start of the page, whose scans finished in time, and
+  `next_cursor` is the first asset that did not, so the next page resumes
+  exactly there. Assets after it that did finish are not served out of order;
+  their upstream answers are cached for the next page.
+- If not even the first asset finished, it is returned as its interrupted
+  scan came back, marked `undetermined`, and `next_cursor` moves past it, so a caller
+  never re-requests the same cursor forever.
+
 Status codes:
 
 - `200 OK`: page returned. Individual assets may be undetermined — see each
