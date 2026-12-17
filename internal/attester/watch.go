@@ -211,16 +211,36 @@ func (w *Watcher) Checkpoint() error {
 	return nil
 }
 
+// PollResult is everything one poll observed: flag transitions, and uses of
+// clawback or freeze (issue #617). Each list is oldest first per issuer.
+type PollResult struct {
+	Transitions []FlagTransition
+	Exercised   []PowerExercised
+}
+
 // Poll reads every operation each issuer gained since the last poll, filters
 // them client-side, and returns the flag transitions they caused, oldest
 // first. An issuer whose fetch fails keeps its cursor, so the next poll
 // retries from the same point instead of skipping operations.
+//
+// Poll drops the PowerExercised events the same operations produced; use
+// PollEvents to receive both.
 func (w *Watcher) Poll(ctx context.Context) ([]FlagTransition, error) {
-	var out []FlagTransition
+	r, err := w.PollEvents(ctx)
+	return r.Transitions, err
+}
+
+// PollEvents is Poll, also returning each use of clawback or freeze by an
+// attested issuer. Both come from the same pass over the same operations, so
+// the cursor, retry and checkpoint behavior is the same for both: an event
+// is reported at least once.
+func (w *Watcher) PollEvents(ctx context.Context) (PollResult, error) {
+	var out PollResult
 	var firstErr error
 	for _, st := range w.issuers {
-		ts, err := w.pollIssuer(ctx, st)
-		out = append(out, ts...)
+		r, err := w.pollIssuer(ctx, st)
+		out.Transitions = append(out.Transitions, r.Transitions...)
+		out.Exercised = append(out.Exercised, r.Exercised...)
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -228,18 +248,22 @@ func (w *Watcher) Poll(ctx context.Context) ([]FlagTransition, error) {
 	return out, firstErr
 }
 
-func (w *Watcher) pollIssuer(ctx context.Context, st *issuerState) ([]FlagTransition, error) {
-	var out []FlagTransition
+func (w *Watcher) pollIssuer(ctx context.Context, st *issuerState) (PollResult, error) {
+	var out PollResult
 	for {
 		ops, err := w.h.Operations(ctx, st.issuer, st.cursor, horizon.Ascending, operationsPageSize)
 		if err != nil {
 			return out, fmt.Errorf("watch %s: %w", st.issuer, err)
 		}
 		for _, op := range ops {
+			if ev, ok := DetectPowerExercised(st.issuer, op); ok {
+				ev.Assets = append([]string(nil), st.assets...)
+				out.Exercised = append(out.Exercised, ev)
+			}
 			next, changed := ApplyOperation(st.flags, st.issuer, op)
 			if changed {
 				added, removed := flagDelta(st.flags, next)
-				out = append(out, FlagTransition{
+				out.Transitions = append(out.Transitions, FlagTransition{
 					Issuer:      st.issuer,
 					Assets:      append([]string(nil), st.assets...),
 					From:        st.flags,
@@ -265,7 +289,16 @@ func (w *Watcher) pollIssuer(ctx context.Context, st *issuerState) ([]FlagTransi
 // reported, not fatal: a Horizon blip must not stop the watch. After each
 // poll's transitions are emitted, the position is checkpointed; an issuer
 // whose fetch failed kept its cursor, so checkpointing it is safe.
+//
+// Run does not report uses of clawback or freeze; RunEvents does.
 func (w *Watcher) Run(ctx context.Context, interval time.Duration, emit func(FlagTransition), onErr func(error)) error {
+	return w.RunEvents(ctx, interval, emit, nil, onErr)
+}
+
+// RunEvents is Run, also calling emitPower for each use of clawback or freeze
+// by an attested issuer. A nil emitPower drops them. Each poll's events are
+// emitted before the checkpoint, so they are at least once, like transitions.
+func (w *Watcher) RunEvents(ctx context.Context, interval time.Duration, emit func(FlagTransition), emitPower func(PowerExercised), onErr func(error)) error {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
@@ -273,9 +306,14 @@ func (w *Watcher) Run(ctx context.Context, interval time.Duration, emit func(Fla
 		case <-ctx.Done():
 			return fmt.Errorf("watch stopped: %w", ctx.Err())
 		case <-t.C:
-			ts, err := w.Poll(ctx)
-			for _, tr := range ts {
+			r, err := w.PollEvents(ctx)
+			for _, tr := range r.Transitions {
 				emit(tr)
+			}
+			if emitPower != nil {
+				for _, ev := range r.Exercised {
+					emitPower(ev)
+				}
 			}
 			if err != nil && ctx.Err() == nil {
 				onErr(err)
